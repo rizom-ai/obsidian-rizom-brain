@@ -47,6 +47,13 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
+      # The sync engine has its own package since rizom-ai/brains#1101; at a
+      # ref from before, its tests are among the plugin's.
+      - name: Test the sync engine
+        if: hashFiles('packages/vault-sync/package.json') != ''
+        working-directory: packages/vault-sync
+        run: bun test
+
       - name: Test and build the plugin
         working-directory: packages/obsidian-plugin
         run: |
