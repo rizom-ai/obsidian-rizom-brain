@@ -1,11 +1,11 @@
 import { z } from "@brains/utils/zod";
 import { bytesOf, textOf } from "./hash";
-import { vaultShapesSchema, type VaultShape } from "../vault-files/shapes";
+import { vaultShapesSchema, type VaultShape } from "./shapes";
 
 /** The first brain release with the drive's sync endpoints. */
 export const MIN_BRAIN_VERSION = "0.2.0-alpha.769";
 
-/** One HTTP exchange, as Obsidian's `requestUrl` and a test both make it. */
+/** One HTTP exchange, as Obsidian's `requestUrl`, `fetch` and a test all make it. */
 export interface HttpRequest {
   url: string;
   method: string;
@@ -72,6 +72,25 @@ const relatedAnswerSchema: z.ZodObject<{
   /** False from a brain that keeps no index of meaning: it has nothing to measure by. */
   indexed: z.boolean().default(true),
 });
+
+const publishedSchema: z.ZodObject<{
+  published: z.ZodLiteral<true>;
+  url: z.ZodOptional<z.ZodString>;
+}> = z.object({
+  published: z.literal(true),
+  /** Where it is published, when the brain says. */
+  url: z.string().optional(),
+});
+
+/** What the brain answered to "publish this". */
+export type PublishOutcome =
+  | { status: "published"; url?: string }
+  /** The brain's own sentence on why not. */
+  | { status: "refused"; reason: string }
+  /** A brain from before it could be asked. */
+  | { status: "unsupported" }
+  /** Nothing that could be read as an answer. */
+  | { status: "unavailable" };
 
 /** The app password is wrong, revoked or expired. */
 export class DriveAuthError extends Error {
@@ -335,6 +354,29 @@ export class DriveClient {
     const parsed = relatedAnswerSchema.safeParse(jsonOf(textOf(response.body)));
     if (!parsed.success) return undefined;
     return parsed.data.indexed ? parsed.data.related : "unindexed";
+  }
+
+  /** Ask the brain to publish the entry a file is, now. */
+  async publish(path: string): Promise<PublishOutcome> {
+    const response = await this.send(
+      "POST",
+      ".brain/publish",
+      { "Content-Type": "application/json" },
+      bytesOf(JSON.stringify({ path })),
+    );
+    if (response.status === 404 || response.status === 405) {
+      return { status: "unsupported" };
+    }
+    if (response.status === 200) {
+      const parsed = publishedSchema.safeParse(jsonOf(textOf(response.body)));
+      if (!parsed.success) return { status: "unavailable" };
+      const { url } = parsed.data;
+      return { status: "published", ...(url !== undefined && { url }) };
+    }
+    const reason = textOf(response.body).trim();
+    return response.status < 500 && reason !== ""
+      ? { status: "refused", reason }
+      : { status: "unavailable" };
   }
 
   /**
