@@ -17,6 +17,10 @@ export {
   type AskTurn,
   type HttpResponse,
   type RelatedEntry,
+  type FoundEntry,
+  type OtherBrainFound,
+  type EntryLinkAnswer,
+  type LinkableBrain,
 } from "./drive-client";
 export {
   ChangeFollower,
@@ -38,6 +42,10 @@ export {
   type PublishAnswer,
   type RelatedAnswer,
   type RelatedNote,
+  type SearchAnswer,
+  type BrainsAnswer,
+  type ResolveAnswer,
+  type FoundNote,
   type SyncReport,
   type SyncStatus,
 } from "./engine";
@@ -46,6 +54,7 @@ export {
   CONFLICTS_FOLDER,
   IMAGE_FOLDER,
   conflictCopyPath,
+  isReadOnlyPath,
   placementOf,
   type FileFlavor,
 } from "./paths";
@@ -66,4 +75,9 @@ export {
   type VaultShape,
 } from "./shapes";
 export { UNWATCHED_MINUTES, fullSyncDue } from "./schedule";
+export {
+  filledTemplate,
+  generateTemplate,
+  type FilledTemplate,
+} from "./template";
 export { sha256Hex } from "./hash";

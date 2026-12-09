@@ -1,4 +1,5 @@
 import { z } from "@brains/utils/zod";
+import { parseEntryAddress } from "@brains/utils/entry-address";
 import { bytesOf, textOf } from "./hash";
 import { vaultShapesSchema, type VaultShape } from "./shapes";
 
@@ -64,14 +65,181 @@ const relatedEntrySchema: RelatedEntrySchema = z.object({
 /** An entry the brain holds near another. */
 export type RelatedEntry = z.output<RelatedEntrySchema>;
 
+type FoundEntrySchema = z.ZodObject<{
+  path: z.ZodString;
+  title: z.ZodString;
+  entityType: z.ZodString;
+  score: z.ZodNumber;
+  excerpt: z.ZodString;
+}>;
+
+const foundEntrySchema: FoundEntrySchema = z.object({
+  /** The entry's file, as a path below the drive's root. */
+  path: z.string().min(1),
+  title: z.string(),
+  entityType: z.string().min(1),
+  /** How well it matches; higher is better. */
+  score: z.number(),
+  /** Where in its text it matched. */
+  excerpt: z.string(),
+});
+
+/** An entry a search of the brain found. */
+export type FoundEntry = z.output<FoundEntrySchema>;
+
+type OtherBrainFoundSchema = z.ZodObject<{
+  brain: z.ZodString;
+  results: z.ZodArray<
+    z.ZodObject<{
+      address: z.ZodString;
+      title: z.ZodString;
+      excerpt: z.ZodOptional<z.ZodString>;
+      url: z.ZodOptional<z.ZodString>;
+      score: z.ZodNumber;
+    }>
+  >;
+}>;
+
+const otherBrainFoundSchema: OtherBrainFoundSchema = z.object({
+  /** The brain's domain. */
+  brain: z.string().min(1),
+  results: z.array(
+    z.object({
+      /** The entry's address: `@brain/type/id`. */
+      address: z.string().min(1),
+      title: z.string(),
+      /** Where in its text it matched. */
+      excerpt: z.string().optional(),
+      /** Its page, when it has one. */
+      url: z.string().optional(),
+      score: z.number(),
+    }),
+  ),
+});
+
+/** What another brain found, each entry by its address. */
+export type OtherBrainFound = z.output<OtherBrainFoundSchema>;
+
+const searchAnswerSchema: z.ZodObject<{
+  results: z.ZodArray<FoundEntrySchema>;
+  others: z.ZodOptional<z.ZodArray<OtherBrainFoundSchema>>;
+  notAnswering: z.ZodOptional<z.ZodArray<z.ZodString>>;
+  busy: z.ZodOptional<z.ZodArray<z.ZodString>>;
+}> = z.object({
+  results: z.array(foundEntrySchema),
+  /** Each other brain that answered a search across brains. */
+  others: z.array(otherBrainFoundSchema).optional(),
+  /** The brains that did not answer in time. */
+  notAnswering: z.array(z.string()).optional(),
+  /** The brains past their limits, by their own say. */
+  busy: z.array(z.string()).optional(),
+});
+
+/** What a search of the brain found, and of the brains it is connected with when they were asked. */
+export type DriveSearchAnswer = z.output<typeof searchAnswerSchema>;
+
+type LinkableBrainSchema = z.ZodObject<{
+  domain: z.ZodString;
+  name: z.ZodString;
+}>;
+
+const linkableBrainSchema: LinkableBrainSchema = z.object({
+  /** The brain's domain, as a link names it: `[[@yeehaa.io/…]]`. */
+  domain: z.string().min(1),
+  /** The name the brain is shown under. */
+  name: z.string(),
+});
+
+/** A brain this one is connected with, which a note may link to. */
+export type LinkableBrain = z.output<LinkableBrainSchema>;
+
+const brainsAnswerSchema: z.ZodObject<{
+  brains: z.ZodArray<LinkableBrainSchema>;
+}> = z.object({ brains: z.array(linkableBrainSchema) });
+
+type EntryLinkAnswerSchema = z.ZodDiscriminatedUnion<
+  [
+    z.ZodObject<{
+      status: z.ZodLiteral<"found">;
+      title: z.ZodString;
+      url: z.ZodString;
+      stale: z.ZodOptional<z.ZodBoolean>;
+    }>,
+    z.ZodObject<{
+      status: z.ZodLiteral<"copy">;
+      title: z.ZodString;
+      path: z.ZodString;
+      copyId: z.ZodString;
+    }>,
+    z.ZodObject<{
+      status: z.ZodLiteral<"shared">;
+      title: z.ZodString;
+      text: z.ZodString;
+    }>,
+    z.ZodObject<{ status: z.ZodLiteral<"not-found"> }>,
+    z.ZodObject<{ status: z.ZodLiteral<"not-answering"> }>,
+  ]
+>;
+
+const entryLinkAnswerSchema: EntryLinkAnswerSchema = z.discriminatedUnion(
+  "status",
+  [
+    z.object({
+      status: z.literal("found"),
+      title: z.string(),
+      url: z.string(),
+      /** The page the brain last gave: it did not answer now. */
+      stale: z.boolean().optional(),
+    }),
+    z.object({
+      status: z.literal("copy"),
+      title: z.string(),
+      /** The copy's file in the vault: `@brain/type/id.md`. */
+      path: z.string(),
+      /** The copy's id on the brain. */
+      copyId: z.string(),
+    }),
+    z.object({
+      status: z.literal("shared"),
+      title: z.string(),
+      /** The owner's signed document, to read, never to edit. */
+      text: z.string(),
+    }),
+    z.object({ status: z.literal("not-found") }),
+    z.object({ status: z.literal("not-answering") }),
+  ],
+);
+
+/**
+ * Where another brain's entry is: its title and page, a copy the brain
+ * holds, the text of an entry shared with the brain, that the brain shows
+ * no such entry, or that it did not answer.
+ */
+export type EntryLinkAnswer = z.output<EntryLinkAnswerSchema>;
+
 const relatedAnswerSchema: z.ZodObject<{
   related: z.ZodArray<RelatedEntrySchema>;
   indexed: z.ZodDefault<z.ZodBoolean>;
+  others: z.ZodOptional<z.ZodArray<OtherBrainFoundSchema>>;
+  notAnswering: z.ZodOptional<z.ZodArray<z.ZodString>>;
+  busy: z.ZodOptional<z.ZodArray<z.ZodString>>;
 }> = z.object({
   related: z.array(relatedEntrySchema),
   /** False from a brain that keeps no index of meaning: it has nothing to measure by. */
   indexed: z.boolean().default(true),
+  /** Each other brain that answered, when they were asked. */
+  others: z.array(otherBrainFoundSchema).optional(),
+  /** The brains that did not answer in time. */
+  notAnswering: z.array(z.string()).optional(),
+  /** The brains past their limits, by their own say. */
+  busy: z.array(z.string()).optional(),
 });
+
+/**
+ * What the brain holds nearest to a file, and what the brains it is
+ * connected with hold near it when they were asked.
+ */
+export type DriveRelatedAnswer = z.output<typeof relatedAnswerSchema>;
 
 const publishedSchema: z.ZodObject<{
   published: z.ZodLiteral<true>;
@@ -96,6 +264,7 @@ type AskSourceSchema = z.ZodObject<{
   title: z.ZodString;
   path: z.ZodOptional<z.ZodString>;
   url: z.ZodOptional<z.ZodString>;
+  address: z.ZodCatch<z.ZodOptional<z.ZodString>>;
   excerpt: z.ZodOptional<z.ZodString>;
 }>;
 
@@ -104,6 +273,15 @@ const askSourceSchema: AskSourceSchema = z.object({
   /** Its file, as a path below the drive's root, when the brain names one. */
   path: z.string().min(1).optional(),
   url: z.string().min(1).optional(),
+  /**
+   * Its entry's address when it is another brain's: `@yeehaa.io/post/x`.
+   * One that is not such an address is left out, and the source kept.
+   */
+  address: z
+    .string()
+    .refine((written) => parseEntryAddress(written)?.brain !== undefined)
+    .optional()
+    .catch(undefined),
   excerpt: z.string().optional(),
 });
 
@@ -399,25 +577,94 @@ export class DriveClient {
 
   /**
    * The entries the brain holds nearest to the entry at a path, closest
-   * first. `"unsupported"` from a brain from before it could tell,
-   * `"unindexed"` from one that keeps no index of meaning; nothing when what
-   * came back is no answer (a proxy's page, say).
+   * first; with `brains` (`all`, or a comma list of domains), what the
+   * brains it is connected with hold near it too, asked with the note's
+   * title and opening. `"unsupported"` from a brain from before it could
+   * tell; nothing when what came back is no answer (a proxy's page, say).
    */
   async related(
     path: string,
     limit: number,
-  ): Promise<RelatedEntry[] | "unsupported" | "unindexed" | undefined> {
+    options: { brains?: string | undefined } = {},
+  ): Promise<DriveRelatedAnswer | "unsupported" | undefined> {
     const response = await this.send("GET", ".brain/related", {}, undefined, {
       path,
       limit: String(limit),
+      ...(options.brains ? { brains: options.brains } : {}),
     });
     if (response.status === 404 || response.status === 405) {
       return "unsupported";
     }
     if (response.status !== 200) return undefined;
     const parsed = relatedAnswerSchema.safeParse(jsonOf(textOf(response.body)));
-    if (!parsed.success) return undefined;
-    return parsed.data.indexed ? parsed.data.related : "unindexed";
+    return parsed.success ? parsed.data : undefined;
+  }
+
+  /**
+   * Search the brain: by meaning where it keeps an index, else by words;
+   * with `brains` (`all`, or a comma list of domains), the brains it is
+   * connected with too. `"unsupported"` from a brain from before it could
+   * be searched.
+   */
+  async search(
+    query: string,
+    limit: number,
+    options: { brains?: string | undefined } = {},
+  ): Promise<DriveSearchAnswer | "unsupported" | undefined> {
+    const response = await this.send("GET", ".brain/search", {}, undefined, {
+      q: query,
+      limit: String(limit),
+      ...(options.brains ? { brains: options.brains } : {}),
+    });
+    if (response.status === 404 || response.status === 405) {
+      return "unsupported";
+    }
+    if (response.status !== 200) return undefined;
+    const parsed = searchAnswerSchema.safeParse(jsonOf(textOf(response.body)));
+    return parsed.success ? parsed.data : undefined;
+  }
+
+  /**
+   * The brains the brain is connected with, which a note may link to.
+   * `"unsupported"` from a brain from before it could tell; nothing when
+   * what came back is no answer.
+   */
+  async brains(): Promise<LinkableBrain[] | "unsupported" | undefined> {
+    const response = await this.send("GET", ".brain/brains");
+    if (response.status === 404 || response.status === 405) {
+      return "unsupported";
+    }
+    if (response.status !== 200) return undefined;
+    const parsed = brainsAnswerSchema.safeParse(jsonOf(textOf(response.body)));
+    return parsed.success ? parsed.data.brains : undefined;
+  }
+
+  /**
+   * Where the entry another brain's address (`@brain/type/id`) names is.
+   * The brain answers a 404 with a body for an entry shown nowhere, so a
+   * bare 404 is a brain from before it could tell: `"unsupported"`. With
+   * `readable`, the editor asking can show an entry's text, and is answered
+   * with a copy held there or a shared entry's text too.
+   */
+  async resolve(
+    address: string,
+    options: { readable?: boolean } = {},
+  ): Promise<EntryLinkAnswer | "unsupported" | undefined> {
+    const response = await this.send("GET", ".brain/resolve", {}, undefined, {
+      address,
+      ...(options.readable && { readable: "1" }),
+    });
+    const parsed = entryLinkAnswerSchema.safeParse(
+      jsonOf(textOf(response.body)),
+    );
+    if (response.status === 404 && parsed.data?.status === "not-found") {
+      return parsed.data;
+    }
+    if (response.status === 404 || response.status === 405) {
+      return "unsupported";
+    }
+    if (response.status !== 200) return undefined;
+    return parsed.success ? parsed.data : undefined;
   }
 
   /** One of the brain's ask calls: a JSON body sent, a turn read back. */

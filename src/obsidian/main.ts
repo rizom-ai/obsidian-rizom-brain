@@ -22,7 +22,10 @@ import {
   SyncEngine,
   mergePartial,
   type AskAnswer,
+  type BrainsAnswer,
   type FileNote,
+  type RelatedAnswer,
+  type SearchAnswer,
   type HttpFetch,
   type SyncReport,
   type SyncState,
@@ -33,7 +36,15 @@ import { ASK_VIEW, AskView } from "./ask-view";
 import { capturedNote, linkOf } from "./capture";
 import { explorerMarks } from "./explorer-marks";
 import { FileListMarks } from "./file-list-marks";
+import { OtherBrainsAsking } from "./related-model";
 import { RELATED_VIEW, RelatedView } from "./related-view";
+import { EntryLinkSuggest, suggestFirst } from "./entry-link-suggest";
+import {
+  otherBrainAddress,
+  otherBrainFile,
+  readingState,
+  resolveNotice,
+} from "./entry-link-model";
 import {
   CaptureModal,
   ConfirmModal,
@@ -41,6 +52,7 @@ import {
   DeletesModal,
   FilesModal,
   FirstSyncModal,
+  SharedEntryModal,
 } from "./modals";
 import { BUSY_MS, ObsidianVault } from "./obsidian-vault";
 import { obsidianFiles } from "../vault-files/vault-files";
@@ -141,6 +153,19 @@ export default class RizomBrainPlugin extends Plugin {
     },
     fullSync: (): void => void this.syncNow(),
   });
+  /**
+   * Related across brains: asked only with the option on, after 2 s on a
+   * note, and kept until it is saved.
+   */
+  private readonly otherBrains = new OtherBrainsAsking({
+    enabled: (): boolean => this.config.relatedOtherBrains,
+    ask: async (path): Promise<RelatedAnswer | undefined> =>
+      this.getEngine()?.related(path, undefined, { brains: "all" }),
+    wait: (ms): Promise<void> =>
+      new Promise((resolve) => {
+        window.setTimeout(resolve, ms);
+      }),
+  });
   private lastFullSync = 0;
   private settingTab: RizomBrainSettingTab | undefined;
   /** Writes of the plugin's data file, one after another. */
@@ -186,7 +211,11 @@ export default class RizomBrainPlugin extends Plugin {
     this.registerView(
       RELATED_VIEW,
       (leaf) =>
-        new RelatedView(leaf, async (path) => this.getEngine()?.related(path)),
+        new RelatedView(
+          leaf,
+          async (path) => this.getEngine()?.related(path),
+          this.otherBrains,
+        ),
     );
     this.registerView(
       ASK_VIEW,
@@ -216,11 +245,23 @@ export default class RizomBrainPlugin extends Plugin {
     // The panel follows the note that is open.
     this.registerEvent(
       this.app.workspace.on("file-open", (file) => {
+        if (file) this.showAsItReads(file.path);
         for (const leaf of this.app.workspace.getLeavesOfType(RELATED_VIEW)) {
           if (leaf.view instanceof RelatedView) void leaf.view.show(file);
         }
       }),
     );
+    // Links to other brains' entries: offered after [[@, and opened as
+    // their pages.
+    const entryLinks = new EntryLinkSuggest(this.app, {
+      brains: async (): Promise<BrainsAnswer | undefined> =>
+        this.getEngine()?.brains(),
+      search: async (query, brain): Promise<SearchAnswer | undefined> =>
+        this.getEngine()?.search(query, 20, { brains: brain }),
+    });
+    this.registerEditorSuggest(entryLinks);
+    suggestFirst(this.app, entryLinks);
+    this.followOtherBrainLinks();
     this.addCommand({
       id: "capture",
       name: "Send a thought to your brain",
@@ -744,6 +785,71 @@ export default class RizomBrainPlugin extends Plugin {
     await workspace.revealLeaf(leaf);
   }
 
+  /**
+   * A click on a link to another brain's entry opens its copy in the vault
+   * when this brain took one, else its page in the browser, else the text
+   * its brain shares with this one, to read. Every link Obsidian opens, in
+   * reading view and as you edit, goes through `openLinkText`, which would
+   * make a file of an address it cannot place; such a link is taken before
+   * it gets there, and every other link goes on as ever.
+   */
+  private followOtherBrainLinks(): void {
+    const { workspace } = this.app;
+    const original = workspace.openLinkText;
+    const following: typeof original = async (linktext, ...rest) => {
+      const address = otherBrainAddress(linktext);
+      // A copy taken into this brain is a file in the vault: it opens here.
+      if (
+        address === undefined ||
+        this.app.vault.getAbstractFileByPath(otherBrainFile(address)) instanceof
+          TFile
+      ) {
+        return original.call(workspace, linktext, ...rest);
+      }
+      await this.openOtherEntry(address);
+    };
+    workspace.openLinkText = following;
+    // Put back as it was, unless something else took it over since.
+    this.register(() => {
+      if (workspace.openLinkText === following) {
+        workspace.openLinkText = original;
+      }
+    });
+  }
+
+  /**
+   * Another brain's entry opens as it reads: the vault holds it as its
+   * owner wrote it, and an edit would be undone at the next sync.
+   */
+  private showAsItReads(path: string): void {
+    const leaf = this.app.workspace.getMostRecentLeaf();
+    const reading = leaf ? readingState(path, leaf.getViewState()) : undefined;
+    if (leaf && reading) void leaf.setViewState(reading);
+  }
+
+  /**
+   * Open another brain's entry: the copy the brain holds, in the vault;
+   * its page in the browser; or the text that brain shares with this one,
+   * to read. Else say why not.
+   */
+  private async openOtherEntry(address: string): Promise<void> {
+    const answer = await this.getEngine()?.resolve(address, { readable: true });
+    if (answer?.status === "copy") {
+      const copy = this.app.vault.getAbstractFileByPath(answer.path);
+      if (copy instanceof TFile) {
+        await this.app.workspace.getLeaf().openFile(copy);
+        return;
+      }
+    }
+    if (answer?.status === "shared") {
+      new SharedEntryModal(this.app, { address, ...answer }).open();
+      return;
+    }
+    const notice = resolveNotice(address, answer);
+    if (notice !== undefined) new Notice(notice);
+    if (answer?.status === "found") window.open(answer.url);
+  }
+
   /** Count the conflicts that wait, for the status bar. */
   private async countConflicts(): Promise<void> {
     const engine = this.getEngine();
@@ -943,6 +1049,20 @@ class RizomBrainSettingTab extends PluginSettingTab {
             .updateSettings({ showMarks: value })
             .then(() => plugin.settingsMarksChanged());
         }),
+      );
+
+    new Setting(containerEl)
+      .setName("Related across connected brains")
+      .setDesc(
+        "The related panel also asks the brains yours is connected with what they hold near the open note: after two seconds on the note, and once until you save it. Only the note's title and opening are sent, never the whole note.",
+      )
+      .addToggle((toggle) =>
+        toggle
+          .setValue(plugin.config.relatedOtherBrains)
+          .onChange(
+            (value) =>
+              void plugin.updateSettings({ relatedOtherBrains: value }),
+          ),
       );
 
     new Setting(containerEl)

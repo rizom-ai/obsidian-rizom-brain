@@ -8,6 +8,10 @@ import {
   type AskTurn,
   type PutOptions,
   type RelatedEntry,
+  type FoundEntry,
+  type OtherBrainFound,
+  type EntryLinkAnswer,
+  type LinkableBrain,
 } from "./drive-client";
 import { getErrorMessage } from "@brains/utils/error";
 import { bytesOf, sameBytes, sha256Hex, textOf } from "./hash";
@@ -17,7 +21,9 @@ import {
   IMAGE_FOLDER,
   conflictCopyPath,
   extensionOf,
+  isReadOnlyPath,
   isSyncedType,
+  OTHER_BRAIN_MARK,
   placementOf,
   type FileFlavor,
   type Placement,
@@ -33,6 +39,10 @@ export const DOWNLOADS_AT_ONCE = 6;
 
 /** How many deletions one sync makes before it asks first. */
 export const DELETE_LIMIT = 5;
+
+/** Why a file the person put under another brain's folder stays in the vault. */
+const READ_ONLY_REASON =
+  "Another brain's entries are read-only here: a file of your own goes elsewhere in the vault.";
 
 export type SyncStatus =
   | "synced"
@@ -71,16 +81,72 @@ export interface RelatedNote extends RelatedEntry {
   inVault: boolean;
 }
 
+/** An entry a search found, as a file of the vault. */
+export interface FoundNote extends FoundEntry {
+  /** Whether the vault holds its file, so it can be opened. */
+  inVault: boolean;
+}
+
+/**
+ * What a search of the brain found, or why it could not be asked. A search
+ * across brains also holds what each other brain found, and names those
+ * that did not answer in time and those past their limits.
+ */
+export type SearchAnswer =
+  | {
+      status: "ok";
+      entries: FoundNote[];
+      others?: OtherBrainFound[] | undefined;
+      notAnswering?: string[] | undefined;
+      busy?: string[] | undefined;
+    }
+  /** The brain is from before it could be searched. */
+  | { status: "old-brain" }
+  | { status: "offline" | "unavailable" | "signed-out" };
+
+/**
+ * What other brains hold near a file, when they were asked: each one's
+ * entries by address, and those that did not answer in time and those
+ * past their limits. Absent from a brain from before it could ask them.
+ */
+interface RelatedAcross {
+  others?: OtherBrainFound[] | undefined;
+  notAnswering?: string[] | undefined;
+  busy?: string[] | undefined;
+}
+
 /** What the brain says is related to a file, or why it could not be asked. */
 export type RelatedAnswer =
-  | { status: "ok"; entries: RelatedNote[] }
+  | ({ status: "ok"; entries: RelatedNote[] } & RelatedAcross)
   /** The file is the vault's only, or has not gone up yet. */
   | { status: "not-in-brain" }
   /** The brain is from before it could tell. */
   | { status: "old-brain" }
-  /** The brain keeps no index of meaning, so it has nothing to tell by. */
-  | { status: "no-index" }
+  /** The brain keeps no index of meaning, so it has nothing of its own to tell by. */
+  | ({ status: "no-index" } & RelatedAcross)
   | { status: "offline" | "unavailable" | "signed-out" };
+
+/** Why the brain could not be asked. */
+interface DriveFailure {
+  status: "offline" | "unavailable" | "signed-out";
+}
+
+/** The brains a note may link to, or why they could not be read. */
+export type BrainsAnswer =
+  | { status: "ok"; brains: LinkableBrain[] }
+  /** The brain is from before it could tell. */
+  | { status: "old-brain" }
+  | DriveFailure;
+
+/**
+ * Where another brain's entry a link names is, or why it could not be
+ * found: that brain shows no such entry, or did not answer.
+ */
+export type ResolveAnswer =
+  | EntryLinkAnswer
+  /** The brain is from before it could tell. */
+  | { status: "old-brain" }
+  | DriveFailure;
 
 /** What came of asking the brain a question, or answering what it waits on. */
 export type AskAnswer =
@@ -201,6 +267,11 @@ interface Context {
   imageFiles: Map<string, string>;
   /** The vault's files in `image/`. */
   vaultImages: Set<string>;
+  /**
+   * Files the vault listed and that were gone when they were read: the
+   * vault changed while it was read, so this sync judges none of them.
+   */
+  vanished: Set<string>;
   remote?: Remote;
 }
 
@@ -293,7 +364,12 @@ export class SyncEngine {
         }
         // Only types the vault holds: the brain's own, like its conflict
         // records, change without anything here to fetch.
-        const held = new Set([NOTE_TYPE, ...context.state.typeFolders]);
+        // Another brain's entries changed: every folder of theirs, "@".
+        const held = new Set([
+          NOTE_TYPE,
+          OTHER_BRAIN_MARK,
+          ...context.state.typeFolders,
+        ]);
         const wanted = new Set(
           types.filter((type) => held.has(type) && isSyncedType(type)),
         );
@@ -301,7 +377,7 @@ export class SyncEngine {
         if (wanted.size === 0) return;
         const inScope = (path: string): boolean => {
           const slash = path.indexOf("/");
-          return wanted.has(slash < 0 ? NOTE_TYPE : path.slice(0, slash));
+          return isWanted(wanted, slash < 0 ? NOTE_TYPE : path.slice(0, slash));
         };
         const remote = await this.listRemote(context, wanted);
         await this.replayRenames(context);
@@ -371,7 +447,7 @@ export class SyncEngine {
   /** Upload one file when it differs from the version last agreed on. */
   private async uploadChanged(context: Context, path: string): Promise<void> {
     const placement = this.place(path, context.types);
-    if (placement.kind !== "synced") return;
+    if (placement.kind !== "synced" || isReadOnlyPath(path)) return;
     const stat = await this.vault.stat(path);
     if (!stat) return;
     const bytes = await this.vault.read(path);
@@ -389,21 +465,55 @@ export class SyncEngine {
   }
 
   /**
+   * Search the brain: by meaning where it keeps an index, else by words.
+   * With `brains` (`all`, or a comma list of domains), the brains it is
+   * connected with too. This reads and waits on nothing else: it is not
+   * queued behind a sync.
+   */
+  async search(
+    query: string,
+    limit: number,
+    options: { brains?: string | undefined } = {},
+  ): Promise<SearchAnswer> {
+    return this.reaching(async (): Promise<SearchAnswer> => {
+      const found = await this.drive.search(query, limit, options);
+      if (found === "unsupported") return { status: "old-brain" };
+      if (!found) return { status: "unavailable" };
+      const { results, ...across } = found;
+      return {
+        status: "ok",
+        entries: await Promise.all(
+          results.map(async (entry) => ({
+            ...entry,
+            inVault: await this.vault.exists(entry.path),
+          })),
+        ),
+        ...across,
+      };
+    });
+  }
+
+  /**
    * The entries the brain holds nearest to a file, for showing beside it.
-   * Only a file the brain holds is asked about. This reads and waits on
-   * nothing else: it is not queued behind a sync.
+   * With `brains` (`all`, or a comma list of domains), what the brains it is
+   * connected with hold near it too: the brain asks them with the note's
+   * title and opening, never the note. Only a file the brain holds is asked
+   * about. This reads and waits on nothing else: it is not queued behind a
+   * sync.
    */
   async related(
     path: string,
     limit: number = RELATED_LIMIT,
+    options: { brains?: string | undefined } = {},
   ): Promise<RelatedAnswer> {
     const state = await this.store.load();
     if (!state.paths[path]) return { status: "not-in-brain" };
-    try {
-      const related = await this.drive.related(path, limit);
-      if (related === "unsupported") return { status: "old-brain" };
-      if (related === "unindexed") return { status: "no-index" };
-      if (!related) return { status: "unavailable" };
+    return this.reaching(async (): Promise<RelatedAnswer> => {
+      const found = await this.drive.related(path, limit, options);
+      if (found === "unsupported") return { status: "old-brain" };
+      if (!found) return { status: "unavailable" };
+      const { related, indexed, ...across } = found;
+      if (!indexed) return { status: "no-index", ...across };
       return {
         status: "ok",
         entries: await Promise.all(
@@ -412,7 +522,44 @@ export class SyncEngine {
             inVault: await this.vault.exists(entry.path),
           })),
         ),
+        ...across,
       };
+    });
+  }
+
+  /**
+   * The brains the brain is connected with, which a note may link to. This
+   * reads and waits on nothing else: it is not queued behind a sync.
+   */
+  async brains(): Promise<BrainsAnswer> {
+    return this.reaching(async () => {
+      const brains = await this.drive.brains();
+      if (brains === "unsupported") return { status: "old-brain" };
+      return brains ? { status: "ok", brains } : { status: "unavailable" };
+    });
+  }
+
+  /**
+   * Where the entry another brain's address (`@brain/type/id`) names is:
+   * its title and page, as the brain last heard or asks now; with
+   * `readable`, for an editor that can show it, a copy the brain holds or
+   * the text of an entry shared with it. Not queued behind a sync.
+   */
+  async resolve(
+    address: string,
+    options: { readable?: boolean } = {},
+  ): Promise<ResolveAnswer> {
+    return this.reaching(async () => {
+      const answer = await this.drive.resolve(address, options);
+      if (answer === "unsupported") return { status: "old-brain" };
+      return answer ?? { status: "unavailable" };
+    });
+  }
+
+  /** A call to the drive, with its failures as statuses. */
+  private async reaching<T>(call: () => Promise<T>): Promise<T | DriveFailure> {
+    try {
+      return await call();
     } catch (error) {
       if (error instanceof DriveOfflineError) return { status: "offline" };
       if (error instanceof DriveAuthError) return { status: "signed-out" };
@@ -428,22 +575,12 @@ export class SyncEngine {
 
   /** An ask call's outcome, with the drive's failures as statuses. */
   private async asking(call: () => Promise<AskOutcome>): Promise<AskAnswer> {
-    try {
+    return this.reaching(async (): Promise<AskAnswer> => {
       const outcome = await call();
       return outcome.status === "unsupported"
         ? { status: "old-brain" }
         : outcome;
-    } catch (error) {
-      if (error instanceof DriveOfflineError) return { status: "offline" };
-      if (error instanceof DriveAuthError) return { status: "signed-out" };
-      if (
-        error instanceof DriveUnavailableError ||
-        error instanceof DriveMissingError
-      ) {
-        return { status: "unavailable" };
-      }
-      throw error;
-    }
+    });
   }
 
   /**
@@ -760,6 +897,8 @@ export class SyncEngine {
   noteDeleted(path: string): Promise<void> {
     return this.exclusive(async () => {
       const state = await this.store.load();
+      // Another brain's entry is not this person's to delete: it comes back.
+      if (isReadOnlyPath(path)) return;
       if (!state.paths[path] || state.deletes.includes(path)) return;
       state.deletes.push(path);
       await this.store.save(state);
@@ -774,7 +913,8 @@ export class SyncEngine {
       const followed = state.conflicts.some((one) => one.path === from);
       state.conflicts = movedConflicts(state.conflicts, from, to);
       const pending = state.renames.some((rename) => rename.to === from);
-      const known = state.paths[from] !== undefined || pending;
+      const known =
+        (state.paths[from] !== undefined || pending) && !isReadOnlyPath(from);
       if (known) state.renames.push({ from, to });
       if (known || followed) await this.store.save(state);
     });
@@ -841,6 +981,7 @@ export class SyncEngine {
       types: new Set(state.typeFolders),
       imageFiles: imageFilesOf(Object.keys(state.paths)),
       vaultImages: new Set(),
+      vanished: new Set(),
     };
     try {
       // An older brain would hold saves back and refuse renames: nothing is
@@ -986,7 +1127,7 @@ export class SyncEngine {
       }
     };
     for (const type of typeFolders.filter(isSyncedType)) {
-      if (only === undefined || only.has(type)) await walk(type);
+      if (only === undefined || isWanted(only, type)) await walk(type);
     }
 
     context.state.typeFolders = typeFolders;
@@ -1025,7 +1166,11 @@ export class SyncEngine {
       }
       if (placement.flavor === "image") context.vaultImages.add(path);
       const stat = await this.vault.stat(path);
-      if (!stat) continue;
+      // Moved or deleted since it was listed: the next sync sees what became of it.
+      if (!stat) {
+        context.vanished.add(path);
+        continue;
+      }
       const known = context.state.paths[path];
       // A file whose size and time are as recorded is the file recorded.
       if (known?.size === stat.size && known.mtime === stat.mtime) {
@@ -1038,7 +1183,17 @@ export class SyncEngine {
         });
         continue;
       }
-      const bytes = await this.vault.read(path);
+      const bytes = await this.vault
+        .read(path)
+        .catch(async (error: unknown) => {
+          // Gone since it was looked at: left for the next sync, as above.
+          if (await this.vault.stat(path)) throw error;
+          return undefined;
+        });
+      if (!bytes) {
+        context.vanished.add(path);
+        continue;
+      }
       local.set(path, {
         ...this.localFile(placement.flavor, stat, bytes),
         hash: await sha256Hex(bytes),
@@ -1072,7 +1227,9 @@ export class SyncEngine {
       (same ? plan.agreed : plan.replace).push(path);
     }
     for (const path of local.keys()) {
-      if (!remote.files.has(path)) plan.upload.push(path);
+      // A file of its own under another brain's folder stays in the vault.
+      if (!remote.files.has(path) && !isReadOnlyPath(path))
+        plan.upload.push(path);
     }
     return plan;
   }
@@ -1125,6 +1282,8 @@ export class SyncEngine {
     for (const path of paths) {
       // A move waiting for the brain: neither half is compared until it is made.
       if (paired.waiting.has(path)) continue;
+      // Gone while the vault was read: what became of it is not known yet.
+      if (context.vanished.has(path)) continue;
       const known = state.paths[path];
       const etag = remote.files.get(path);
       const file = local.get(path);
@@ -1138,6 +1297,16 @@ export class SyncEngine {
       }
       if (this.vault.isBusy(path) && !editedHere) continue;
       try {
+        if (isReadOnlyPath(path)) {
+          this.mirror(
+            context,
+            path,
+            { known, etag, file },
+            downloads,
+            remoteGone,
+          );
+          continue;
+        }
         if (!known) {
           if (file && etag !== undefined) {
             await this.meetNew(context, path, file, etag);
@@ -1210,6 +1379,39 @@ export class SyncEngine {
   }
 
   /**
+   * Another brain's entry, which the vault holds as the brain does: a
+   * version changed or deleted here is fetched again, one the brain no
+   * longer holds goes, and a file the brain never held stays in the vault
+   * alone. Nothing is sent to the brain.
+   */
+  private mirror(
+    context: Context,
+    path: string,
+    seen: {
+      known: SyncState["paths"][string] | undefined;
+      etag: string | undefined;
+      file: LocalFile | undefined;
+    },
+    downloads: { path: string; file: LocalFile | undefined }[],
+    remoteGone: string[],
+  ): void {
+    const { known, etag, file } = seen;
+    const { state } = context;
+    state.deletes = state.deletes.filter((marked) => marked !== path);
+    if (etag === undefined) {
+      if (known && file) remoteGone.push(path);
+      else if (known) delete state.paths[path];
+      else if (file) {
+        context.report.localOnly.push({ path, reason: READ_ONLY_REASON });
+      }
+      return;
+    }
+    if (file?.hash !== known?.hash || etag !== known?.etag) {
+      downloads.push({ path, file });
+    }
+  }
+
+  /**
    * Files moved in the vault without the editor telling of it, as a folder
    * watcher or a file manager leaves them: a file the brain and the vault
    * agreed on is gone, and a new one holds the same content. Each such pair
@@ -1245,6 +1447,7 @@ export class SyncEngine {
           ([path, known]) =>
             inScope(path) &&
             !local.has(path) &&
+            !context.vanished.has(path) &&
             remote.files.get(path) === known.etag,
         )
         .map(([path, known]) => [path, known.hash] as const),
@@ -1691,6 +1894,17 @@ export class SyncEngine {
 }
 
 /** Record a conflict as waiting for the person; a copy is recorded once. */
+/**
+ * Whether a folder is among those asked for: by its name, or, for a folder
+ * of another brain's entries, by the `@` that stands for all of them.
+ */
+function isWanted(wanted: ReadonlySet<string>, folder: string): boolean {
+  return (
+    wanted.has(folder) ||
+    (isReadOnlyPath(folder) && wanted.has(OTHER_BRAIN_MARK))
+  );
+}
+
 function keepOpen(
   state: SyncState,
   conflict: SyncState["conflicts"][number],
