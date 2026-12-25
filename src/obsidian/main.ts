@@ -1,14 +1,12 @@
 import {
   Notice,
   Plugin,
-  PluginSettingTab,
-  Setting,
   TFile,
-  requestUrl,
-  type App,
   type ObsidianProtocolData,
+  type TAbstractFile,
 } from "obsidian";
 import {
+  COMMENT_TYPE,
   ChangeFollower,
   type Watching,
   ChangeWatcher,
@@ -23,10 +21,11 @@ import {
   mergePartial,
   type AskAnswer,
   type BrainsAnswer,
+  type CommentAnswer,
+  type CommentsAnswer,
   type FileNote,
   type RelatedAnswer,
   type SearchAnswer,
-  type HttpFetch,
   type SyncReport,
   type SyncState,
 } from "@brains/vault-sync";
@@ -34,17 +33,13 @@ import { acceptConnect, originOf, type PendingConnect } from "./connect";
 import { getErrorMessage } from "@brains/utils/error";
 import { ASK_VIEW, AskView } from "./ask-view";
 import { capturedNote, linkOf } from "./capture";
+import { commentOnNotes } from "./comments";
+import type { NoteComments } from "./comments-model";
 import { explorerMarks } from "./explorer-marks";
 import { FileListMarks } from "./file-list-marks";
 import { OtherBrainsAsking } from "./related-model";
 import { RELATED_VIEW, RelatedView } from "./related-view";
 import { EntryLinkSuggest, suggestFirst } from "./entry-link-suggest";
-import {
-  otherBrainAddress,
-  otherBrainFile,
-  readingState,
-  resolveNotice,
-} from "./entry-link-model";
 import {
   CaptureModal,
   ConfirmModal,
@@ -52,9 +47,10 @@ import {
   DeletesModal,
   FilesModal,
   FirstSyncModal,
-  SharedEntryModal,
 } from "./modals";
 import { BUSY_MS, ObsidianVault } from "./obsidian-vault";
+import { PersonDeletes } from "./person-deletes";
+import { Soon } from "./soon";
 import { obsidianFiles } from "../vault-files/vault-files";
 import {
   addressKey,
@@ -69,33 +65,19 @@ import {
   type PluginData,
 } from "./settings";
 
+import { obsidianFetch } from "./obsidian-fetch";
+import {
+  followOtherBrainLinks,
+  openOtherEntry,
+  showAsItReads,
+} from "./other-brain-links";
+import { RizomBrainSettingTab } from "./settings-tab";
+
 /** The `obsidian://` action the brain hands a new app password back to. */
 const PROTOCOL_ACTION = "rizom-brain";
 
-/** Requests through Obsidian, on desktop and mobile, without CORS. */
-const obsidianFetch: HttpFetch = async (request) => {
-  const body =
-    request.body === undefined
-      ? undefined
-      : new Uint8Array(request.body).buffer;
-  const response = await requestUrl({
-    url: request.url,
-    method: request.method,
-    headers: request.headers,
-    ...(body !== undefined && { body }),
-    throw: false,
-  });
-  return {
-    status: response.status,
-    headers: Object.fromEntries(
-      Object.entries(response.headers).map(([name, value]) => [
-        name.toLowerCase(),
-        value,
-      ]),
-    ),
-    body: new Uint8Array(response.arrayBuffer),
-  };
-};
+/** How long after a delete or a rename the brain is told: a run of them makes one sync. */
+const SYNC_SOON_MS = 1_000;
 
 const STATUS_TEXT: Record<SyncReport["status"], string> = {
   synced: "Brain: synced",
@@ -135,6 +117,17 @@ export default class RizomBrainPlugin extends Plugin {
   private conflicts = 0;
   private status: SyncReport["status"] | "not-connected" = "not-connected";
   private saveTimers = new Map<string, number>();
+  /** The deletes Obsidian was asked to make: the person's own. */
+  private readonly personDeletes = new PersonDeletes();
+  /** A sync a moment after a delete or a rename, so the brain follows now. */
+  private readonly syncSoon = new Soon(
+    () => void this.syncNow(),
+    SYNC_SOON_MS,
+    {
+      set: (run, ms): number => window.setTimeout(run, ms),
+      clear: (id): void => window.clearTimeout(id),
+    },
+  );
   private interval: number | undefined;
   /** Waits on the brain for changes, so they arrive as they happen. */
   private readonly follower = new ChangeFollower({
@@ -151,7 +144,14 @@ export default class RizomBrainPlugin extends Plugin {
       const engine = this.getEngine();
       if (engine) await this.run(() => engine.syncTypes(types));
     },
-    fullSync: (): void => void this.syncNow(),
+    // The comments on the open note are read again when any changed.
+    onChanged: (types): void => {
+      if (types.includes(COMMENT_TYPE)) void this.comments?.read();
+    },
+    fullSync: (): void => {
+      void this.syncNow();
+      void this.comments?.read();
+    },
   });
   /**
    * Related across brains: asked only with the option on, after 2 s on a
@@ -166,6 +166,8 @@ export default class RizomBrainPlugin extends Plugin {
         window.setTimeout(resolve, ms);
       }),
   });
+  /** The comments on the open note, beside it and marked in it. */
+  private comments: NoteComments | undefined;
   private lastFullSync = 0;
   private settingTab: RizomBrainSettingTab | undefined;
   /** Writes of the plugin's data file, one after another. */
@@ -245,12 +247,18 @@ export default class RizomBrainPlugin extends Plugin {
     // The panel follows the note that is open.
     this.registerEvent(
       this.app.workspace.on("file-open", (file) => {
-        if (file) this.showAsItReads(file.path);
+        if (file) showAsItReads(this.app, file.path);
         for (const leaf of this.app.workspace.getLeavesOfType(RELATED_VIEW)) {
           if (leaf.view instanceof RelatedView) void leaf.view.show(file);
         }
       }),
     );
+    this.comments = commentOnNotes(this, {
+      read: async (path): Promise<CommentsAnswer | undefined> =>
+        this.getEngine()?.comments(path),
+      act: async (path, action): Promise<CommentAnswer | undefined> =>
+        this.getEngine()?.comment(path, action),
+    });
     // Links to other brains' entries: offered after [[@, and opened as
     // their pages.
     const entryLinks = new EntryLinkSuggest(this.app, {
@@ -261,7 +269,9 @@ export default class RizomBrainPlugin extends Plugin {
     });
     this.registerEditorSuggest(entryLinks);
     suggestFirst(this.app, entryLinks);
-    this.followOtherBrainLinks();
+    followOtherBrainLinks(this, (address) =>
+      openOtherEntry(this.app, this.getEngine(), address),
+    );
     this.addCommand({
       id: "capture",
       name: "Send a thought to your brain",
@@ -322,6 +332,7 @@ export default class RizomBrainPlugin extends Plugin {
   override onunload(): void {
     for (const timer of this.saveTimers.values()) window.clearTimeout(timer);
     if (this.marksTimer !== undefined) window.clearTimeout(this.marksTimer);
+    this.syncSoon.stop();
     this.fileListMarks?.clear();
     this.follower.stop();
   }
@@ -437,9 +448,43 @@ export default class RizomBrainPlugin extends Plugin {
     );
   }
 
+  /**
+   * Note each delete Obsidian is asked to make. Its delete event tells of a
+   * file that left the vault, not of who removed it; every delete made in
+   * Obsidian goes through one of these two calls, and a file removed from
+   * outside (a git branch switch, another sync tool) through neither.
+   */
+  private watchPersonDeletes(): void {
+    const vault = this.app.vault;
+    const noting =
+      <Rest extends unknown[]>(
+        make: (file: TAbstractFile, ...rest: Rest) => Promise<void>,
+      ) =>
+      async (file: TAbstractFile, ...rest: Rest): Promise<void> => {
+        const done = this.personDeletes.asked(file.path);
+        try {
+          await make(file, ...rest);
+        } finally {
+          done();
+        }
+      };
+    const trash = vault.trash.bind(vault);
+    const remove = vault.delete.bind(vault);
+    const notingTrash = noting(trash);
+    const notingRemove = noting(remove);
+    vault.trash = notingTrash;
+    vault.delete = notingRemove;
+    this.register(() => {
+      // Wrapped again by another plugin since: theirs stays, around ours.
+      if (vault.trash === notingTrash) vault.trash = trash;
+      if (vault.delete === notingRemove) vault.delete = remove;
+    });
+  }
+
   private registerVaultEvents(): void {
     const vault = this.vault;
     if (!vault) return;
+    this.watchPersonDeletes();
     // Whatever changed, by whom: the marks follow.
     const changed = (): void => this.markFilesSoon();
     this.registerEvent(this.app.vault.on("create", changed));
@@ -463,8 +508,13 @@ export default class RizomBrainPlugin extends Plugin {
     this.registerEvent(
       this.app.vault.on("delete", (file) => {
         if (!(file instanceof TFile) || vault.isOwnEvent(file.path)) return;
+        // A file that went missing some other way is not deleted in the
+        // brain on its own: the next sync asks about it.
+        if (!this.personDeletes.covers(file.path)) return;
         const engine = this.getEngine();
-        if (engine) void this.serially(() => engine.noteDeleted(file.path));
+        if (!engine) return;
+        void this.serially(() => engine.noteDeleted(file.path));
+        this.syncSoon.ask();
       }),
     );
     this.registerEvent(
@@ -474,6 +524,7 @@ export default class RizomBrainPlugin extends Plugin {
         const engine = this.getEngine();
         if (engine) {
           void this.serially(() => engine.noteRenamed(oldPath, file.path));
+          this.syncSoon.ask();
         }
       }),
     );
@@ -599,6 +650,8 @@ export default class RizomBrainPlugin extends Plugin {
     }
     void this.countConflicts();
     this.markFilesSoon();
+    // A note that just went up can be commented on from now.
+    if (report.status === "synced") void this.comments?.synced();
     const engine = this.getEngine();
     if (report.firstSync && engine && !this.asking.firstSync) {
       this.asking.firstSync = true;
@@ -785,71 +838,6 @@ export default class RizomBrainPlugin extends Plugin {
     await workspace.revealLeaf(leaf);
   }
 
-  /**
-   * A click on a link to another brain's entry opens its copy in the vault
-   * when this brain took one, else its page in the browser, else the text
-   * its brain shares with this one, to read. Every link Obsidian opens, in
-   * reading view and as you edit, goes through `openLinkText`, which would
-   * make a file of an address it cannot place; such a link is taken before
-   * it gets there, and every other link goes on as ever.
-   */
-  private followOtherBrainLinks(): void {
-    const { workspace } = this.app;
-    const original = workspace.openLinkText;
-    const following: typeof original = async (linktext, ...rest) => {
-      const address = otherBrainAddress(linktext);
-      // A copy taken into this brain is a file in the vault: it opens here.
-      if (
-        address === undefined ||
-        this.app.vault.getAbstractFileByPath(otherBrainFile(address)) instanceof
-          TFile
-      ) {
-        return original.call(workspace, linktext, ...rest);
-      }
-      await this.openOtherEntry(address);
-    };
-    workspace.openLinkText = following;
-    // Put back as it was, unless something else took it over since.
-    this.register(() => {
-      if (workspace.openLinkText === following) {
-        workspace.openLinkText = original;
-      }
-    });
-  }
-
-  /**
-   * Another brain's entry opens as it reads: the vault holds it as its
-   * owner wrote it, and an edit would be undone at the next sync.
-   */
-  private showAsItReads(path: string): void {
-    const leaf = this.app.workspace.getMostRecentLeaf();
-    const reading = leaf ? readingState(path, leaf.getViewState()) : undefined;
-    if (leaf && reading) void leaf.setViewState(reading);
-  }
-
-  /**
-   * Open another brain's entry: the copy the brain holds, in the vault;
-   * its page in the browser; or the text that brain shares with this one,
-   * to read. Else say why not.
-   */
-  private async openOtherEntry(address: string): Promise<void> {
-    const answer = await this.getEngine()?.resolve(address, { readable: true });
-    if (answer?.status === "copy") {
-      const copy = this.app.vault.getAbstractFileByPath(answer.path);
-      if (copy instanceof TFile) {
-        await this.app.workspace.getLeaf().openFile(copy);
-        return;
-      }
-    }
-    if (answer?.status === "shared") {
-      new SharedEntryModal(this.app, { address, ...answer }).open();
-      return;
-    }
-    const notice = resolveNotice(address, answer);
-    if (notice !== undefined) new Notice(notice);
-    if (answer?.status === "found") window.open(answer.url);
-  }
-
   /** Count the conflicts that wait, for the status bar. */
   private async countConflicts(): Promise<void> {
     const engine = this.getEngine();
@@ -954,158 +942,5 @@ export default class RizomBrainPlugin extends Plugin {
     this.settingTab?.display();
     new Notice("Connected to your brain.");
     await this.syncNow();
-  }
-}
-
-class RizomBrainSettingTab extends PluginSettingTab {
-  private readonly plugin: RizomBrainPlugin;
-
-  constructor(app: App, plugin: RizomBrainPlugin) {
-    super(app, plugin);
-    this.plugin = plugin;
-  }
-
-  override hide(): void {
-    this.plugin.settingsClosed();
-  }
-
-  override display(): void {
-    const { containerEl, plugin } = this;
-    containerEl.empty();
-
-    new Setting(containerEl)
-      .setName("Brain address")
-      .setDesc("The address of your brain, for example yourname.rizom.ai.")
-      .addText((text) =>
-        text
-          .setPlaceholder("yourname.rizom.ai")
-          .setValue(plugin.config.address)
-          .onChange((value) => void plugin.updateSettings({ address: value })),
-      );
-
-    new Setting(containerEl)
-      .setName("Connect")
-      .setDesc(
-        "Opens your brain in the browser. Confirm there, and this vault gets its own app password.",
-      )
-      .addButton((button) =>
-        button
-          .setButtonText("Connect")
-          .setCta()
-          .onClick(() => plugin.startConnect()),
-      );
-
-    new Setting(containerEl)
-      .setName("App password")
-      .setDesc(
-        "Filled in by Connect. You can also create an app password that may save changes in your brain's Drive settings and enter it here.",
-      )
-      .addText((text) =>
-        text
-          .setPlaceholder("Username")
-          .setValue(plugin.config.username)
-          .onChange(
-            (value) => void plugin.updateSettings({ username: value.trim() }),
-          ),
-      )
-      .addText((text) => {
-        text.inputEl.type = "password";
-        text
-          .setPlaceholder("Password")
-          .setValue(plugin.config.password)
-          .onChange(
-            (value) => void plugin.updateSettings({ password: value.trim() }),
-          );
-      });
-
-    const check = new Setting(containerEl)
-      .setName("Check the connection")
-      .addButton((button) =>
-        button.setButtonText("Check").onClick(async () => {
-          check.setDesc("Checking…");
-          check.setDesc(await plugin.checkConnection());
-        }),
-      );
-
-    new Setting(containerEl)
-      .setName("Sync after saving")
-      .setDesc("Send a note to your brain a few seconds after you stop typing.")
-      .addToggle((toggle) =>
-        toggle
-          .setValue(plugin.config.syncOnSave)
-          .onChange(
-            (value) => void plugin.updateSettings({ syncOnSave: value }),
-          ),
-      );
-
-    new Setting(containerEl)
-      .setName("Marks in the file list")
-      .setDesc(
-        "A dot beside a file that is not in step with your brain: colored while it waits to sync, gray when it stays in this vault only, red when it is in conflict or your brain refused it.",
-      )
-      .addToggle((toggle) =>
-        toggle.setValue(plugin.config.showMarks).onChange((value) => {
-          void plugin
-            .updateSettings({ showMarks: value })
-            .then(() => plugin.settingsMarksChanged());
-        }),
-      );
-
-    new Setting(containerEl)
-      .setName("Related across connected brains")
-      .setDesc(
-        "The related panel also asks the brains yours is connected with what they hold near the open note: after two seconds on the note, and once until you save it. Only the note's title and opening are sent, never the whole note.",
-      )
-      .addToggle((toggle) =>
-        toggle
-          .setValue(plugin.config.relatedOtherBrains)
-          .onChange(
-            (value) =>
-              void plugin.updateSettings({ relatedOtherBrains: value }),
-          ),
-      );
-
-    new Setting(containerEl)
-      .setName("Compare everything every")
-      .setDesc(
-        "Changes in your brain arrive as they happen. This full comparison catches anything missed, and runs every five minutes at most while your brain cannot be asked for changes.",
-      )
-      .addDropdown((dropdown) =>
-        dropdown
-          .addOptions({
-            "5": "5 minutes",
-            "15": "15 minutes",
-            "30": "30 minutes",
-            "60": "hour",
-          })
-          .setValue(String(plugin.config.intervalMinutes))
-          .onChange(
-            (value) =>
-              void plugin.updateSettings({ intervalMinutes: Number(value) }),
-          ),
-      );
-
-    new Setting(containerEl)
-      .setName("Templates, dropdowns and tables")
-      .setDesc(
-        "The brain's templates, field definitions and table views are in _obsidian/. Templates work from Obsidian's Templates; tables open as Bases. For dropdowns on fields like status, install the Metadata Menu plugin and set its class files path to _obsidian/fileClasses.",
-      );
-
-    new Setting(containerEl)
-      .setName("Pasted images")
-      .setDesc(
-        "Your brain keeps images in the image folder. To have pasted images go there, set Files and links → Default location for new attachments to “In the folder specified below” and enter image.",
-      );
-
-    new Setting(containerEl)
-      .setName("Sync now")
-      .addButton((button) =>
-        button.setButtonText("Sync now").onClick(() => void plugin.syncNow()),
-      )
-      .addButton((button) =>
-        button
-          .setButtonText("Files that are not synced")
-          .onClick(() => plugin.showFiles()),
-      );
   }
 }

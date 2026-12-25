@@ -21,6 +21,11 @@ export {
   type OtherBrainFound,
   type EntryLinkAnswer,
   type LinkableBrain,
+  type CommentAction,
+  type CommentMark,
+  type CommentPassage,
+  type CommentRemark,
+  type CommentThread,
 } from "./drive-client";
 export {
   ChangeFollower,
@@ -29,28 +34,32 @@ export {
   type Watching,
 } from "./change-follower";
 export { ChangeWatcher, type WatchState } from "./change-watcher";
-export {
-  DELETE_LIMIT,
-  SyncEngine,
-  type DeleteDecision,
-  type FileMark,
-  type FileNote,
-  type FirstSyncPlan,
-  type Notice,
-  type AskAnswer,
-  type OpenConflict,
-  type PublishAnswer,
-  type RelatedAnswer,
-  type RelatedNote,
-  type SearchAnswer,
-  type BrainsAnswer,
-  type ResolveAnswer,
-  type FoundNote,
-  type SyncReport,
-  type SyncStatus,
-} from "./engine";
+export { DELETE_LIMIT, SyncEngine } from "./engine";
+export type {
+  AskAnswer,
+  BrainsAnswer,
+  CommentAnswer,
+  CommentsAnswer,
+  FoundNote,
+  PublishAnswer,
+  RelatedAnswer,
+  RelatedNote,
+  ResolveAnswer,
+  SearchAnswer,
+} from "./brain-answers";
+export type {
+  DeleteDecision,
+  FileMark,
+  FileNote,
+  FirstSyncPlan,
+  Notice,
+  OpenConflict,
+  SyncReport,
+  SyncStatus,
+} from "./sync-report";
 export { imagesDown, imagesUp } from "./images";
 export {
+  COMMENT_TYPE,
   CONFLICTS_FOLDER,
   IMAGE_FOLDER,
   conflictCopyPath,
