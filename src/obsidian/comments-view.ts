@@ -5,8 +5,10 @@ import type {
   CommentThread,
 } from "@brains/vault-sync";
 import {
+  DRAFT,
   passageLine,
   placeComments,
+  proposalSource,
   remarkTime,
   type NoteComments,
 } from "./comments-model";
@@ -23,22 +25,16 @@ export interface CommentedNote {
   reveal(thread: CommentThread): void;
 }
 
-/** What is written about the words being commented on, among the replies. */
-const DRAFT = "draft";
-
 /**
  * A side panel: the threads of comments on the open note, one per passage,
  * in the order the passages come in the note. A thread whose passage is no
  * longer in the note stays, and can be attached to other words. Resolved
- * threads are kept out of the way.
+ * threads are kept out of the way. What the brain suggests as a thread comes
+ * first, to be added to the comments or dismissed.
  */
 export class CommentsView extends ItemView {
   private readonly comments: NoteComments;
   private readonly note: CommentedNote;
-  /** What is being written and not yet sent, by thread. */
-  private readonly writing = new Map<string, string>();
-  /** Why the last try at a thread did not work, by thread. */
-  private readonly failed = new Map<string, string>();
   /** The thread asked to be removed, until that is confirmed or not. */
   private removing: string | undefined;
   /** Whether the brain is being asked to do something right now. */
@@ -86,18 +82,20 @@ export class CommentsView extends ItemView {
 
   private async run(key: string, action: CommentAction): Promise<void> {
     if (this.doing) return;
+    // Of the note it is sent from; another one may be open when it arrives.
+    const { writing, failed } = this.comments.unsent;
     this.doing = true;
     this.render();
     const failure = await this.comments.act(action);
     this.doing = false;
     this.removing = undefined;
     if (failure === undefined) {
-      this.failed.delete(key);
+      failed.delete(key);
       if (action.act === "open" || action.act === "answer") {
-        this.writing.delete(key);
+        writing.delete(key);
       }
     } else {
-      this.failed.set(key, failure);
+      failed.set(key, failure);
     }
     this.render();
   }
@@ -105,7 +103,8 @@ export class CommentsView extends ItemView {
   /** Show the comments as they are now. */
   render(): void {
     const { contentEl } = this;
-    const { path, says, waiting, threads, draft, active } = this.comments.shown;
+    const { path, says, waiting, threads, proposals, draft, active } =
+      this.comments.shown;
     const typing =
       contentEl.querySelector<HTMLTextAreaElement>("textarea:focus")?.dataset[
         "for"
@@ -129,7 +128,23 @@ export class CommentsView extends ItemView {
       });
     }
     if (draft) this.composer(contentEl, draft);
-    if (!draft && !waiting && says === undefined && threads.length === 0) {
+    if (proposals.length > 0) {
+      const suggested = contentEl.createDiv({
+        cls: "rizom-brain-comments-suggested",
+      });
+      suggested.createDiv({
+        text: "Suggested from conversations",
+        cls: "rizom-brain-comments-suggested-title",
+      });
+      proposals.forEach((proposal) => this.proposal(suggested, proposal));
+    }
+    if (
+      !draft &&
+      !waiting &&
+      says === undefined &&
+      threads.length === 0 &&
+      proposals.length === 0
+    ) {
       contentEl.createDiv({
         text: "No comments yet. Select words in the note and choose Comment on selection to say something about them.",
         cls: "rizom-brain-reason",
@@ -178,9 +193,10 @@ export class CommentsView extends ItemView {
       cls: "rizom-brain-comment-box",
       attr: { rows: key === DRAFT ? "3" : "1", placeholder, "data-for": key },
     });
-    box.value = this.writing.get(key) ?? "";
+    const { writing } = this.comments.unsent;
+    box.value = writing.get(key) ?? "";
     box.addEventListener("input", () => {
-      this.writing.set(key, box.value);
+      writing.set(key, box.value);
     });
     box.addEventListener("keydown", (event) => {
       // Enter sends; Shift+Enter is a new line.
@@ -207,7 +223,7 @@ export class CommentsView extends ItemView {
   }
 
   private failure(container: HTMLElement, key: string): void {
-    const failure = this.failed.get(key);
+    const failure = this.comments.unsent.failed.get(key);
     if (failure !== undefined) {
       container.createDiv({ text: failure, cls: "rizom-brain-ask-error" });
     }
@@ -235,11 +251,59 @@ export class CommentsView extends ItemView {
       },
       "mod-cta",
     );
-    this.button(buttons, "Cancel", () => {
-      this.writing.delete(DRAFT);
-      this.failed.delete(DRAFT);
-      this.comments.cancel();
+    this.button(buttons, "Cancel", () => this.comments.cancel());
+  }
+
+  private remarks(card: HTMLElement, thread: CommentThread): void {
+    for (const remark of thread.remarks) {
+      const said = card.createDiv({ cls: "rizom-brain-comment-remark" });
+      const who = said.createDiv({ cls: "rizom-brain-comment-who" });
+      who.createSpan({ text: remark.name });
+      who.createSpan({
+        text: remarkTime(remark.at),
+        cls: "rizom-brain-related-type",
+      });
+      said.createDiv({ text: remark.text, cls: "rizom-brain-comment-said" });
+    }
+  }
+
+  /**
+   * What people said about a passage somewhere else, which the brain
+   * suggests as a thread: only the people it was said among see it until
+   * one of them adds it.
+   */
+  private proposal(container: HTMLElement, proposal: CommentThread): void {
+    const threadId = proposal.id;
+    const active = this.comments.shown.active === threadId;
+    const card = container.createDiv({
+      cls: `rizom-brain-comment-thread rizom-brain-comment-suggestion${active ? " rizom-brain-comment-thread-active" : ""}`,
+      attr: { "data-thread": threadId },
     });
+    card.createDiv({
+      text: proposalSource(proposal),
+      cls: "rizom-brain-comment-source",
+    });
+    const quote = card.createEl("button", {
+      text: passageLine(proposal.passage),
+      cls: "rizom-brain-comment-quote",
+      attr: { "aria-label": "Show this passage in the note" },
+    });
+    quote.addEventListener("click", () => {
+      this.comments.look(threadId);
+      this.note.reveal(proposal);
+    });
+    this.remarks(card, proposal);
+    const buttons = card.createDiv({ cls: "rizom-brain-ask-buttons" });
+    this.button(
+      buttons,
+      "Add to comments",
+      () => void this.run(threadId, { act: "accept", threadId }),
+      "mod-cta",
+    );
+    this.button(buttons, "Dismiss", () => {
+      void this.run(threadId, { act: "dismiss", threadId });
+    });
+    this.failure(card, threadId);
   }
 
   private thread(
@@ -275,7 +339,7 @@ export class CommentsView extends ItemView {
           void this.run(threadId, { act: "attach", threadId, passage });
           return;
         }
-        this.failed.set(
+        this.comments.unsent.failed.set(
           threadId,
           "Select the words in the note this is about first, 2,000 characters at most.",
         );
@@ -283,16 +347,7 @@ export class CommentsView extends ItemView {
       });
     }
 
-    for (const remark of thread.remarks) {
-      const said = card.createDiv({ cls: "rizom-brain-comment-remark" });
-      const who = said.createDiv({ cls: "rizom-brain-comment-who" });
-      who.createSpan({ text: remark.name });
-      who.createSpan({
-        text: remarkTime(remark.at),
-        cls: "rizom-brain-related-type",
-      });
-      said.createDiv({ text: remark.text, cls: "rizom-brain-comment-said" });
-    }
+    this.remarks(card, thread);
 
     const answer = (text: string): void =>
       void this.run(threadId, { act: "answer", threadId, text });
